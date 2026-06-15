@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 本工具產生的個人資料（絕對不要上傳！）
+*.db
+config.json
+.wq_tracker_credentials.json
+未交清單.csv
+
+# 系統
+.DS_Store
+Thumbs.db
+
+# 編輯器
+.idea/
+.vscode/
