@@ -10,7 +10,7 @@ WQ 提交追蹤器 — 跟 MeowAlpha 並用的小工具
 一個視窗、幾顆按鈕：
   🔁 讀取候選＋同步狀態   把 MeowAlpha 的候選抓進來，並從伺服器更新「已提交」打勾
   🎯 今日精選 4 個        從還沒交的裡面挑 4 個彼此分散的，幫你選好
-  📤 提交選取             對選取那個提交（成功自動打勾）
+  📤 提交選取             對選取提交（可多選；須伺服器確認才打勾）
   ✓ 標記已提交           手動標記（你在別處交的）
   🌐 開啟網頁             到 BRAIN 網頁看那個 alpha
 
@@ -153,6 +153,22 @@ def fetch_submitted(wq, alpha_id):
 
 def submit(wq, alpha_id):
     return wq.request("POST", f"{API}/alphas/{alpha_id}/submit")
+
+
+def submit_and_verify(wq, alpha_id, retries=6, delay=1.0):
+    """提交後向伺服器確認。回傳 (是否成功, dateSubmitted 或錯誤訊息)。"""
+    r = submit(wq, alpha_id)
+    if r.status_code not in (200, 201):
+        return False, f"HTTP {r.status_code} {r.text[:120]}"
+    for _ in range(retries):
+        time.sleep(delay)
+        flag, date = fetch_submitted(wq, alpha_id)
+        if flag is True:
+            return True, date
+    flag, date = fetch_submitted(wq, alpha_id)
+    if flag is True:
+        return True, date
+    return False, "伺服器尚未確認為已提交（可能配額滿、驗證失敗或仍在處理中）"
 
 
 # ─────────────────────────── 資料 ───────────────────────────
@@ -435,21 +451,25 @@ class App:
         self.busy = True
         self.btn_sync.config(state="disabled")
         smap = self.tracker.status_map()
-        # 只查還沒標記成已提交的（已提交是終態，不用重查）
-        todo = [c["alpha_id"] for c in self.cands if not (smap.get(c["alpha_id"], (0, 0))[0])]
+        todo = [c["alpha_id"] for c in self.cands]
         self._log(f"讀到 {len(self.cands)} 個候選，開始向伺服器同步 {len(todo)} 個的狀態…")
 
         def work():
-            marked = 0
+            marked, unmarked = 0, 0
             for i, aid in enumerate(todo):
                 flag, date = fetch_submitted(self.wq, aid)
+                was_local = bool(smap.get(aid, (0, 0))[0])
                 if flag is True:
                     self.tracker.mark(aid, True, when=date or "1970-01-01T00:00:00")
-                    marked += 1
+                    if not was_local:
+                        marked += 1
+                elif flag is False and was_local:
+                    self.tracker.mark(aid, False)
+                    unmarked += 1
                 if i and i % 20 == 0:
                     self.q.put_nowait(("LOG", f"…已查 {i}/{len(todo)}"))
                 time.sleep(0.3)
-            self.q.put_nowait(("SYNC_DONE", marked))
+            self.q.put_nowait(("SYNC_DONE", marked, unmarked))
         threading.Thread(target=work, daemon=True).start()
 
     def _rows(self):
@@ -517,26 +537,36 @@ class App:
     def _submit(self):
         sel = self.tree.selection()
         if not sel:
-            messagebox.showinfo("選一個", "請先選一列")
+            messagebox.showinfo("選一個", "請先選一列（可多選）")
             return
-        aid = self._aid(sel[0])
-        if self.tracker.is_submitted(aid):
-            if not messagebox.askyesno("已提交過", f"{aid} 紀錄上已交過，仍要再送？"):
-                return
-        elif not messagebox.askyesno("確認提交", f"提交 {aid}？（成功會自動打勾）"):
+        aids = [self._aid(it) for it in sel]
+        already = [a for a in aids if self.tracker.is_submitted(a)]
+        if already and not messagebox.askyesno(
+                "已提交過",
+                f"以下紀錄上已交過，仍要再送？\n" + "、".join(already)):
+            return
+        if len(aids) == 1:
+            prompt = f"提交 {aids[0]}？\n（須伺服器確認後才會打勾）"
+        else:
+            prompt = f"提交這 {len(aids)} 個？\n" + "、".join(aids) + "\n（須伺服器確認後才會打勾）"
+        if not messagebox.askyesno("確認提交", prompt):
             return
         self.btn_submit.config(state="disabled")
 
         def work():
-            try:
-                r = submit(self.wq, aid)
-                if r.status_code in (200, 201):
-                    self.tracker.mark(aid, True)
-                    self.q.put_nowait(("SUBMIT_OK", aid))
-                else:
-                    self.q.put_nowait(("SUBMIT_FAIL", f"{aid}: HTTP {r.status_code} {r.text[:100]}"))
-            except Exception as ex:
-                self.q.put_nowait(("SUBMIT_FAIL", f"{aid}: {ex}"))
+            ok, fail = [], []
+            for aid in aids:
+                try:
+                    success, result = submit_and_verify(self.wq, aid)
+                    if success:
+                        self.tracker.mark(aid, True, when=result or "1970-01-01T00:00:00")
+                        ok.append(aid)
+                    else:
+                        fail.append(f"{aid}: {result}")
+                except Exception as ex:
+                    fail.append(f"{aid}: {ex}")
+                time.sleep(0.5)
+            self.q.put_nowait(("SUBMIT_BATCH", ok, fail))
         threading.Thread(target=work, daemon=True).start()
 
     def _mark(self):
@@ -621,11 +651,21 @@ class App:
                     self.busy = False
                     self.btn_sync.config(state="normal")
                     self._refresh()
-                    self._log(f"🔁 同步完成：本次新標記 {msg} 個為已提交。", "GOOD")
-                elif kind == "SUBMIT_OK":
+                    marked, unmarked = msg
+                    parts = [f"新標記 {marked} 個"]
+                    if unmarked:
+                        parts.append(f"移除 {unmarked} 個假陽性")
+                    self._log(f"🔁 同步完成：{'，'.join(parts)}。", "GOOD")
+                elif kind == "SUBMIT_BATCH":
                     self.btn_submit.config(state="normal")
                     self._refresh()
-                    self._log(f"📤 已提交 {msg}，並打勾。", "GOOD")
+                    ok, fail = msg
+                    if ok:
+                        self._log(f"📤 已提交（伺服器確認）：{'、'.join(ok)}", "GOOD")
+                    if fail:
+                        self._log("📤 提交失敗：\n" + "\n".join(fail), "ERR")
+                        title = "部分提交失敗" if ok else "提交失敗"
+                        messagebox.showerror(title, "\n".join(fail))
                 elif kind == "SUBMIT_FAIL":
                     self.btn_submit.config(state="normal")
                     messagebox.showerror("提交失敗", msg)
